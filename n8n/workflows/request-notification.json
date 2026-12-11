@@ -1,0 +1,148 @@
+{
+  "name": "LendLoop — Request Notification (Signed Webhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Convex Request Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret || secret.length < 16) {\n  throw new Error('LENDLOOP_WEBHOOK_SECRET env var is missing');\n}\n\nconst headers = $input.first().json.headers || {};\nconst sig = (headers['x-lendloop-signature'] || headers['X-LendLoop-Signature'] || '').trim().toLowerCase();\nconst tsRaw = (headers['x-lendloop-timestamp'] || headers['X-LendLoop-Timestamp'] || '').trim();\n\nconst ts = Number(tsRaw);\nconst now = Math.floor(Date.now() / 1000);\nif (!Number.isFinite(ts) || Math.abs(now - ts) > 300) {\n  return [{ json: { verified: false, statusCode: 401, reason: 'Stale or invalid timestamp' } }];\n}\n\nconst rawBody = $input.first().binary?.data\n  ? Buffer.from($input.first().binary.data.data, 'base64').toString('utf8')\n  : JSON.stringify($input.first().json.body);\n\nconst expected = 'sha256=' + crypto\n  .createHmac('sha256', secret)\n  .update(`${ts}.${rawBody}`)\n  .digest('hex');\n\nconst sigBuf = Buffer.from(sig);\nconst expBuf = Buffer.from(expected);\nconst valid = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);\n\nif (!valid) {\n  return [{ json: { verified: false, statusCode: 401, reason: 'Invalid HMAC signature' } }];\n}\n\nconst event = $input.first().json.body || JSON.parse(rawBody);\nreturn [{\n  json: {\n    verified: true,\n    idempotencyKey: event.idempotencyKey,\n    loanId: event.loanId,\n    eventType: event.eventType,\n    toolName: event.toolName,\n    status: event.status,\n    startDate: event.startDate,\n    endDate: event.endDate,\n    recipientAlias: event.recipientAlias,\n    recipientRole: event.recipientRole\n  }\n}];"
+      },
+      "id": "verify-hmac",
+      "name": "Verify HMAC-SHA256 & Replay Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.verified }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-verified",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Data-minimized notification dispatch (logged cleanly; swap/extend with SMTP/Slack node using n8n credentials)\nconst e = $input.first().json;\nconst message = `[LendLoop] Hi ${e.recipientAlias}, borrow request for \"${e.toolName}\" (${e.startDate} to ${e.endDate}) is now: ${e.status.toUpperCase()}.`;\nconsole.log(message);\n\nconst crypto = require('crypto');\nconst ackPayload = JSON.stringify({\n  idempotencyKey: `${e.idempotencyKey}:n8n_ack`,\n  loanId: e.loanId,\n  workflow: 'request_notification',\n  summary: `Notification sent to ${e.recipientRole} (${e.status})`\n});\nconst ts = Math.floor(Date.now() / 1000);\nconst sig = 'sha256=' + crypto\n  .createHmac('sha256', $env.LENDLOOP_WEBHOOK_SECRET)\n  .update(`${ts}.${ackPayload}`)\n  .digest('hex');\n\nreturn [{\n  json: {\n    deliveredMessage: message,\n    ackPayload,\n    ackTimestamp: String(ts),\n    ackSignature: sig\n  }\n}];"
+      },
+      "id": "dispatch-notification",
+      "name": "Send Minimized Notification & Sign Ack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [940, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/api/automation/reminder-ack",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.ackTimestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.ackSignature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.ackPayload }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "convex-writeback",
+      "name": "Idempotent Write-Back to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [1190, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-ok",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1430, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.reason } }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "respond-401",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [940, 420]
+    }
+  ],
+  "connections": {
+    "Convex Request Event Webhook": {
+      "main": [[{ "node": "Verify HMAC-SHA256 & Replay Window", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC-SHA256 & Replay Window": {
+      "main": [[{ "node": "Signature Valid?", "type": "main", "index": 0 }]]
+    },
+    "Signature Valid?": {
+      "main": [
+        [{ "node": "Send Minimized Notification & Sign Ack", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Minimized Notification & Sign Ack": {
+      "main": [[{ "node": "Idempotent Write-Back to Convex", "type": "main", "index": 0 }]]
+    },
+    "Idempotent Write-Back to Convex": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "LendLoop — Error Handler"
+  },
+  "active": false
+}

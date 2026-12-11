@@ -1,0 +1,13 @@
+node_modules/
+.next/
+out/
+.env
+.env.local
+.env.*.local
+.convex/
+convex/_generated/*.tmp
+.DS_Store
+._*
+**/._*
+*.tsbuildinfo
+*.log

@@ -1,0 +1,72 @@
+{
+  "name": "LendLoop — Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst errData = $input.first().json || {};\nconst wfName = errData.workflow?.name || 'Unknown Workflow';\nconst execId = errData.execution?.id || String(Date.now());\nconst errMsg = errData.execution?.error?.message || 'Unhandled n8n workflow error';\n\nconst summary = `[n8n Error] ${wfName} (exec ${execId}): ${errMsg}`;\nconsole.error(summary);\n\nconst body = JSON.stringify({\n  idempotencyKey: `n8n_err:${execId}`,\n  summary\n});\nconst ts = Math.floor(Date.now() / 1000);\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst sig = secret\n  ? 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex')\n  : '';\n\nreturn [{\n  json: {\n    summary,\n    body,\n    timestamp: String(ts),\n    signature: sig\n  }\n}];"
+      },
+      "id": "format-error",
+      "name": "Format & Sign Failure Audit Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/api/automation/failure",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "report-failure-convex",
+      "name": "Log Failure to Convex Audit Table",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [740, 300]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Format & Sign Failure Audit Payload", "type": "main", "index": 0 }]]
+    },
+    "Format & Sign Failure Audit Payload": {
+      "main": [[{ "node": "Log Failure to Convex Audit Table", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
